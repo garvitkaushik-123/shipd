@@ -1,0 +1,199 @@
+diff --git a/kvstore/__init__.py b/kvstore/__init__.py
+index 6361e89..a1ad553 100644
+--- a/kvstore/__init__.py
++++ b/kvstore/__init__.py
+@@ -11,7 +11,7 @@ from .errors import (
+     SnapshotError,
+     WrongTypeError,
+ )
+-from .events import DELETE, EXPIRE, SET, Event
++from .events import DELETE, EVICT, EXPIRE, SET, Event
+ from .snapshot import dump, load
+ from .store import Store
+ 
+@@ -21,6 +21,7 @@ __all__ = [
+     "Clock",
+     "CommandError",
+     "DELETE",
++    "EVICT",
+     "EXPIRE",
+     "Event",
+     "InvalidKeyError",
+diff --git a/kvstore/__main__.py b/kvstore/__main__.py
+index 72ef38d..4f79c8a 100644
+--- a/kvstore/__main__.py
++++ b/kvstore/__main__.py
+@@ -20,11 +20,14 @@ def main(
+ ) -> int:
+     parser = argparse.ArgumentParser(prog="kvstore", description="In-memory key-value store")
+     parser.add_argument("--snapshot", help="load this file at start and save it on exit")
++    parser.add_argument("--max-keys", type=int, metavar="N", help="evict least recently used keys beyond N")
+     options = parser.parse_args(argv)
++    if options.max_keys is not None and options.max_keys < 1:
++        parser.error("--max-keys must be at least 1")
+     stdin = stdin if stdin is not None else sys.stdin
+     stdout = stdout if stdout is not None else sys.stdout
+ 
+-    store = Store()
++    store = Store(max_keys=options.max_keys)
+     if options.snapshot and os.path.exists(options.snapshot):
+         try:
+             snapshot.load(store, options.snapshot)
+diff --git a/kvstore/events.py b/kvstore/events.py
+index 6a18b2c..be6611f 100644
+--- a/kvstore/events.py
++++ b/kvstore/events.py
+@@ -11,7 +11,8 @@ logger = logging.getLogger(__name__)
+ SET = "set"
+ DELETE = "delete"
+ EXPIRE = "expire"
+-EVENT_KINDS = frozenset({SET, DELETE, EXPIRE})
++EVICT = "evict"
++EVENT_KINDS = frozenset({SET, DELETE, EXPIRE, EVICT})
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/kvstore/snapshot.py b/kvstore/snapshot.py
+index 04e29a6..5ef1de1 100644
+--- a/kvstore/snapshot.py
++++ b/kvstore/snapshot.py
+@@ -60,6 +60,9 @@ def load(store: Store, path: str) -> int:
+         raise SnapshotError(f"snapshot is not valid JSON: {exc}") from exc
+ 
+     items = _parse(payload)
++    cap = store.max_keys
++    if cap is not None and len(items) > cap:
++        raise SnapshotError(f"snapshot has {len(items)} entries, more than max_keys={cap}")
+     store._replace_all(items)
+     return len(items)
+ 
+diff --git a/kvstore/store.py b/kvstore/store.py
+index e0158fc..fa1770a 100644
+--- a/kvstore/store.py
++++ b/kvstore/store.py
+@@ -25,7 +25,7 @@ from .clock import Clock, SystemClock
+ from .durations import Duration, normalize_ttl
+ from .entry import Entry
+ from .errors import InvalidValueError, KeyNotFoundError, WrongTypeError
+-from .events import DELETE, EXPIRE, SET, Event, EventBus
++from .events import DELETE, EVICT, EXPIRE, SET, Event, EventBus
+ from .validation import validate_key, validate_value
+ 
+ _MISSING = object()
+@@ -34,12 +34,19 @@ _MISSING = object()
+ class Store:
+     """A dictionary with TTLs, change events and snapshots."""
+ 
+-    def __init__(self, clock: Optional[Clock] = None) -> None:
++    def __init__(self, clock: Optional[Clock] = None, max_keys: Optional[int] = None) -> None:
++        if max_keys is not None and (
++            isinstance(max_keys, bool) or not isinstance(max_keys, int) or max_keys < 1
++        ):
++            raise ValueError("max_keys must be a positive integer or None")
+         self._clock: Clock = clock if clock is not None else SystemClock()
++        self._max_keys = max_keys
+         self._data: Dict[str, Entry] = {}
++        # Keys of ``_data`` from least to most recently used.
++        self._order: Dict[str, None] = {}
+         self._lock = threading.RLock()
+         self._bus = EventBus()
+-        self._counters = {"hits": 0, "misses": 0, "sets": 0, "deletes": 0, "expired": 0}
++        self._counters = {"hits": 0, "misses": 0, "sets": 0, "deletes": 0, "expired": 0, "evicted": 0}
+ 
+     # ------------------------------------------------------------------
+     # Internal primitives
+@@ -48,6 +55,15 @@ class Store:
+     def clock(self) -> Clock:
+         return self._clock
+ 
++    @property
++    def max_keys(self) -> Optional[int]:
++        return self._max_keys
++
++    def _touch(self, key: str) -> None:
++        """Mark ``key`` as the most recently used key."""
++        self._order.pop(key, None)
++        self._order[key] = None
++
+     def _peek(self, key: str) -> Optional[Entry]:
+         """Return the live entry for ``key`` without side effects."""
+         entry = self._data.get(key)
+@@ -67,18 +83,44 @@ class Store:
+ 
+     def _evict(self, key: str) -> None:
+         del self._data[key]
++        self._order.pop(key, None)
+         self._counters["expired"] += 1
+         self._bus.publish(Event(EXPIRE, key, None, self._clock.now()))
+ 
+-    def _put(self, key: str, value: Any, expires_at: Optional[float]) -> None:
++    def _put(
++        self, key: str, value: Any, expires_at: Optional[float], enforce: bool = True
++    ) -> None:
+         """Store an already validated value and announce it."""
++        is_new = key not in self._data
+         self._data[key] = Entry(value, expires_at)
++        self._touch(key)
+         self._counters["sets"] += 1
+         self._bus.publish(Event(SET, key, copy.deepcopy(value), self._clock.now()))
++        if is_new and enforce:
++            self._enforce_capacity()
++
++    def _enforce_capacity(self) -> None:
++        """Bring the number of stored entries back to ``max_keys``.
++
++        Expired entries that have not been discovered yet count as stored.
++        They are dropped first (as ordinary ``expire`` events); only if that
++        is not enough is the least recently used live key evicted.
++        """
++        cap = self._max_keys
++        if cap is None or len(self._data) <= cap:
++            return
++        self.purge_expired()
++        while len(self._data) > cap:
++            victim = next(iter(self._order))
++            del self._data[victim]
++            del self._order[victim]
++            self._counters["evicted"] += 1
++            self._bus.publish(Event(EVICT, victim, None, self._clock.now()))
+ 
+     def _remove(self, key: str) -> None:
+         """Delete a key that is known to be live and announce it."""
+         del self._data[key]
++        self._order.pop(key, None)
+         self._counters["deletes"] += 1
+         self._bus.publish(Event(DELETE, key, None, self._clock.now()))
+ 
+@@ -98,6 +140,7 @@ class Store:
+             key: Entry(value, None if ttl is None else now + ttl) for key, value, ttl in items
+         }
+         self._data = fresh
++        self._order = {key: None for key in fresh}
+ 
+     # ------------------------------------------------------------------
+     # Core operations
+@@ -156,6 +199,7 @@ class Store:
+                     raise KeyNotFoundError(key)
+                 return default
+             self._counters["hits"] += 1
++            self._touch(key)
+             return copy.deepcopy(entry.value)
+ 
+     def delete(self, key: str) -> bool:
+@@ -232,6 +276,7 @@ class Store:
+             for key in keys:
+                 entry = self._live(key)
+                 if entry is not None:
++                    self._touch(key)
+                     result[key] = copy.deepcopy(entry.value)
+         return result
+ 
+@@ -262,7 +307,7 @@ class Store:
+             if src == dst:
+                 return
+             self._live(dst)
+-            self._put(dst, entry.value, entry.expires_at)
++            self._put(dst, entry.value, entry.expires_at, enforce=False)
+             self._remove(src)
+ 
+     def purge_expired(self) -> int:
