@@ -3,7 +3,7 @@
 | File | Use |
 |------|-----|
 | `DESCRIPTION.md` | Problem description to paste into Shipd |
-| `tests.patch` / `test_max_keys.py` | Hidden test patch (adds `tests/test_max_keys.py`, 80+ tests) |
+| `tests.patch` / `test_max_keys.py` | Hidden test patch (adds `tests/test_max_keys.py`, 68 tests) |
 | `solution.patch` | Reference solution (source changes only) |
 | `Dockerfile` | Image that installs the repo and runs `pytest` |
 
